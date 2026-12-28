@@ -16,6 +16,7 @@
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
     <script src="https://cdn.sheetjs.com/xlsx-0.20.1/package/dist/xlsx.full.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/marked@4.3.0/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.4.17/dist/purify.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.6.0/dist/confetti.browser.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.min.js"></script>
@@ -615,6 +616,19 @@
         const RAW_URL = `https://raw.githubusercontent.com/${USER}/${REPO}/main/data.json`;
         const API_URL = `https://api.github.com/repos/${USER}/${REPO}/contents/data.json`;
 
+        // Render Markdown to HTML that is safe to inject. If DOMPurify failed
+        // to load, fall back to plain escaped text rather than raw HTML.
+        const escapeHtml = (text) => String(text ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+        const renderMarkdown = (markdown) => {
+            const html = marked.parse(markdown || "");
+            return window.DOMPurify ? DOMPurify.sanitize(html) : escapeHtml(markdown || "");
+        };
+
         // --- Components ---
 
         const Editor = ({ language, value, theme, onChange }) => {
@@ -661,7 +675,7 @@
             return <div ref={divEl} className="w-full h-full" />;
         };
 
-        const NavBar = ({ view, setView, theme, setTheme, lastSync, onNewLog }) => (
+        const NavBar = ({ view, setView, theme, setTheme, lastSync, onNewLog, data }) => (
             <nav className="sticky top-4 mx-4 md:mx-8 z-50 rounded-2xl glass px-4 py-3 md:px-6 md:py-4 flex flex-col md:flex-row items-center justify-between gap-4 transition-all duration-300 text-slate-900 dark:text-white mb-8 shadow-lg">
                 <div className="flex items-center gap-4 w-full md:w-auto justify-between md:justify-start">
                     <div className="flex items-center gap-3">
@@ -685,12 +699,13 @@
                 </div>
                 <div className="flex items-center gap-2">
                     <button onClick={() => {
-                        const blob = new Blob([localStorage.getItem('dsa-tracker-data') || JSON.stringify({ logs: [], history: [], practice: [], theory: [] })], { type: 'application/json' });
+                        const blob = new Blob([JSON.stringify(data || { logs: [], history: [], practice: [], theory: [] }, null, 2)], { type: 'application/json' });
                         const url = URL.createObjectURL(blob);
                         const a = document.createElement('a');
                         a.href = url;
                         a.download = `dsa-tracker-backup-${new Date().toISOString().split('T')[0]}.json`;
                         a.click();
+                        URL.revokeObjectURL(url);
                     }} className="flex items-center gap-2 px-3 py-2 opacity-60 hover:opacity-100 transition-all border border-slate-300 dark:border-slate-700 rounded-xl font-bold text-xs hover:bg-slate-100 dark:hover:bg-slate-800" title="Export Data">
                         <span className="text-sm">💾</span> <span className="hidden md:inline">Export</span>
                     </button>
@@ -866,7 +881,7 @@
                             <button onClick={() => onDelete(log.id)} className="p-2 hover:bg-red-100 dark:hover:bg-red-900/20 text-red-500 rounded-lg text-xs font-bold flex items-center gap-1">🗑 Delete</button>
                         </div>
                         {log.logic ? (
-                            <div className="markdown-body" dangerouslySetInnerHTML={{ __html: marked.parse(log.logic) }}></div>
+                            <div className="markdown-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(log.logic) }}></div>
                         ) : (
                             <div className="text-xs opacity-50 italic">No notes recorded for this session.</div>
                         )}
@@ -907,6 +922,7 @@
         function App() {
             const [data, setData] = useState({ logs: [], history: [], practice: [], theory: [] });
             const [loading, setLoading] = useState(true);
+            const [dataLoaded, setDataLoaded] = useState(false);
             const [view, setView] = useState("dashboard");
             const [theme, setTheme] = useState(localStorage.getItem('theme') || 'dark');
             const [token, setToken] = useState(localStorage.getItem('gh_token') || "");
@@ -977,6 +993,7 @@
                     .then(resData => {
                         setData({ logs: resData.logs || [], history: resData.history || [], practice: resData.practice || [], theory: resData.theory || [] });
                         setLastSync(new Date().toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }));
+                        setDataLoaded(true);
                         setLoading(false);
                     }).catch(() => {
                         setData({ logs: [], history: [], practice: [], theory: [] });
@@ -1132,13 +1149,22 @@
             }, [data.theory]);
 
             const handleAction = async (updatedData, msg) => {
-                if (!token) { showToast("Please enter GitHub Token first!", "error"); return; }
+                if (!token) { showToast("Please enter GitHub Token first!", "error"); return false; }
+                if (!dataLoaded) { showToast("Data did not load, so saving is blocked to protect your existing data. Refresh and try again.", "error"); return false; }
                 try {
-                    const res = await fetch(API_URL, { headers: { Authorization: `token ${token}` } });
+                    const headers = { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" };
+                    const res = await fetch(API_URL, { headers });
+                    if (!res.ok) throw new Error(`Could not read data.json (GitHub returned ${res.status}). Check your token.`);
                     const file = await res.json();
-                    await fetch(API_URL, { method: "PUT", headers: { Authorization: `token ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ message: msg, content: btoa(unescape(encodeURIComponent(JSON.stringify(updatedData, null, 2)))), sha: file.sha }) });
+                    if (!file.sha) throw new Error("GitHub did not return the current file version. Nothing was saved.");
+                    const saveRes = await fetch(API_URL, { method: "PUT", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ message: msg, content: btoa(unescape(encodeURIComponent(JSON.stringify(updatedData, null, 2)))), sha: file.sha }) });
+                    if (!saveRes.ok) {
+                        const detail = await saveRes.json().catch(() => ({}));
+                        throw new Error(detail.message || `GitHub rejected the save (${saveRes.status}). Nothing was saved.`);
+                    }
                     setData(updatedData); confetti({ particleCount: 150 }); setView("dashboard"); showToast("Saved successfully!", "success");
-                } catch (e) { showToast("Action failed. Check Token/Network.", "error"); }
+                    return true;
+                } catch (e) { showToast(e.message || "Action failed. Check Token/Network.", "error"); return false; }
             };
 
             const runCode = async () => {
@@ -1207,12 +1233,12 @@
 
                 element.innerHTML = `
                     <div style="font-family: 'Plus Jakarta Sans', sans-serif;">
-                        <h1 style="border-bottom: 2px solid #2563eb; padding-bottom: 10px; color: #2563eb; font-size: 24px; font-weight: 800; margin-bottom: 10px;">${item.title || "Untitled"}</h1>
+                        <h1 style="border-bottom: 2px solid #2563eb; padding-bottom: 10px; color: #2563eb; font-size: 24px; font-weight: 800; margin-bottom: 10px;">${escapeHtml(item.title || "Untitled")}</h1>
                         <div style="margin-bottom: 30px; color: #666; font-size: 12px; font-weight: bold; text-transform: uppercase; letter-spacing: 1px;">
-                            ${item.topic || "General"} • ${item.date || new Date().toLocaleDateString()}
+                            ${escapeHtml(item.topic || "General")} • ${escapeHtml(item.date || new Date().toLocaleDateString())}
                         </div>
                         <div style="font-size: 14px; line-height: 1.6;">
-                            ${marked.parse(item.content || item.logic || "")}
+                            ${renderMarkdown(item.content || item.logic || "")}
                         </div>
                         ${item.code ? `
                             <div style="margin-top: 30px; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
@@ -1300,6 +1326,7 @@
                         theme={theme}
                         setTheme={setTheme}
                         lastSync={lastSync}
+                        data={data}
                         onNewLog={() => {
                             setEntry({ title: "", logic: "", code: "", difficulty: "Medium", topic: "General", subtopic: "", date: new Date().toISOString().split('T')[0] });
                             setView("editing");
@@ -1415,7 +1442,7 @@
                                             <div key={t.id} onClick={() => { setTheoryEntry(t); setView("theory_read"); }} className="stat-card !min-h-0 p-6 relative group border-t-4 border-t-pink-500 hover:border-t-pink-400 cursor-pointer hover:scale-[1.02] transition-transform">
                                                 <h3 className="text-xl font-extrabold mb-1 line-clamp-1">{t.title}</h3>
                                                 <div className="text-xs font-bold opacity-50 uppercase tracking-widest mb-4">{t.topic} • {t.date}</div>
-                                                <div className="line-clamp-4 opacity-70 text-sm markdown-body" dangerouslySetInnerHTML={{ __html: marked.parse(t.content) }}></div>
+                                                <div className="line-clamp-4 opacity-70 text-sm markdown-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(t.content) }}></div>
                                             </div>
                                         ))}
                                     {data.theory.length === 0 && (
@@ -1450,7 +1477,7 @@
                                         <span>•</span>
                                         <span>{theoryEntry.date}</span>
                                     </div>
-                                    <div className="markdown-body text-lg" dangerouslySetInnerHTML={{ __html: marked.parse(theoryEntry.content || "") }}></div>
+                                    <div className="markdown-body text-lg" dangerouslySetInnerHTML={{ __html: renderMarkdown(theoryEntry.content || "") }}></div>
                                 </div>
                             </div>
                         ) : view === "theory_edit" ? (
@@ -1498,7 +1525,7 @@
                                         <div className="sticky top-0 right-0 z-10 bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 px-4 py-1 text-xs font-bold uppercase tracking-widest opacity-70">Live Preview</div>
                                         <div
                                             className="p-8 markdown-body"
-                                            dangerouslySetInnerHTML={{ __html: marked.parse(theoryEntry.content || "*Preview will appear here...*") }}
+                                            dangerouslySetInnerHTML={{ __html: renderMarkdown(theoryEntry.content || "*Preview will appear here...*") }}
                                         ></div>
                                     </div>
                                 </div>
@@ -1671,7 +1698,7 @@
                                         <div
                                             className="flex-1 p-4 overflow-auto markdown-body"
                                             style={{ color: theme === 'dark' ? '#f1f5f9' : '#0f172a' }}
-                                            dangerouslySetInnerHTML={{ __html: marked.parse(entry.logic || "*Preview will appear here*") }}
+                                            dangerouslySetInnerHTML={{ __html: renderMarkdown(entry.logic || "*Preview will appear here*") }}
                                         ></div>
                                     </div>
                                 </div>
